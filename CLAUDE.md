@@ -474,6 +474,20 @@ this):**
   client with safe error mapping, tests, `mask_error_details`. See
   `docs/architecture/server-design.md`.
 
+**`text_to_sql` now calls an HTTP service (2026-11-21).** The sections above that
+describe wrapping `rag-text-to-sql` in-process (`run_query`, `asyncio.to_thread`,
+Bedrock/Neon/`rag_store.db` setup, the submodule as a runtime dependency) are
+superseded for the tool's behavior. `src/tools/text_to_sql.py` does
+`POST {TEXT_TO_SQL_API_URL}/query` (default `http://localhost:8000`) with
+`X-API-Key: $TEXT_TO_SQL_API_KEY`, 60 s timeout, fixed safe error messages, and
+passes on the service's 404 `detail` (company not recognised). Full contract and
+error table: `docs/tools.md`, `docs/architecture/server-design.md`. The
+`rag-text-to-sql` submodule and the `-e ./rag-text-to-sql` line in `requirements.txt`
+were **removed 2026-11-21** (the submodule was clean, nothing unpushed; the running
+service uses a separate sibling clone). `requirements.txt` still lists the pipeline's
+heavy packages (not regenerated); `pyproject.toml` is the accurate dependency list.
+The submodule sections earlier in this file are history.
+
 ## Planned build order
 1. Project init (repo, `.gitignore`, `README.md`, `.venv`, `requirements.txt`) — **DONE**
 2. `server.py` — `mcp = FastMCP("tools")`, the shared server instance (successor to
@@ -588,20 +602,36 @@ not started.
     `FastMCP(on_duplicate="error")`); every tool has a description and an object
     schema. Broken four ways to confirm it fails; restored.
 
+17. `src/tools/text_to_sql.py` rewritten to call the text-to-SQL service over
+    HTTP (see the 2026-11-21 section above), and `tests/test_text_to_sql.py`: 22
+    cases (parametrized values counted) with an `httpx.MockTransport` fake: success
+    format, request shape, URL handling, the three error fields and their order,
+    missing key before any request, timeout/connection/401/403/500/422 messages
+    that must not leak the key, URL or body, the 404 `detail` pass-through,
+    malformed 200 bodies, and the error text through `fastmcp.Client`. Broken four
+    ways to confirm it fails; restored.
+
+18. `src/config.py` — typed settings (`Settings`, `get_settings()`, pydantic-settings)
+    for every environment variable: `HOST`, `PORT`, `CORS_ALLOWED_ORIGINS`,
+    `MCP_ALLOWED_HOSTS`, `TLS_CERT_FILE`/`TLS_KEY_FILE`, `TAVILY_API_KEY`,
+    `TEXT_TO_SQL_API_URL`/`TEXT_TO_SQL_API_KEY`. `load_dotenv()` now runs only here;
+    `src/server.py` and both tools read `get_settings()` (fresh per call, not cached,
+    so tests can `monkeypatch` the environment). Startup fails on a bad value
+    (non-numeric/out-of-range `PORT`, `*` in `CORS_ALLOWED_ORIGINS`, one TLS file
+    alone). Keys are `SecretStr` and `hide_input_in_errors` is on (a TLS-pair error
+    printed a raw-input fragment of a real key before that). Added
+    `tests/test_config.py` (17 cases) and the `pydantic-settings` dependency. Broken
+    five ways to confirm it fails; restored. Not included yet: auth settings
+    (`KC_ISSUER`, `MCP_BASE_URL`, `AUTH_REQUIRED`), which belong with the auth work.
+
 (`tools/__init__.py` (now `src/tools/__init__.py`) was originally created, as an empty package marker — not
 numbered, per the usual convention.)
 
 ## Environment
 - Activate venv: `source .venv/bin/activate`
-- Before `pip install -r requirements.txt`: clone
-  `git clone -b tool https://github.com/viplav-artha/rag-text-to-sql.git`
-  as a sibling directory (`rag-text-to-sql/`, git-ignored) — the `-e
-  ./rag-text-to-sql` line in `requirements.txt` needs it to already exist.
-- Install deps: `pip install -r requirements.txt` — now a genuinely heavy
-  set (was just `mcp`/`httpx`/`ddgs`/`python-dotenv`; `text_to_sql`'s
-  editable dependency adds `torch`, `sentence-transformers`, `langgraph`,
-  `langchain-aws`, `sqlalchemy`, `psycopg`, `redis` and their transitive
-  deps), pinned via `pip freeze`
+- Install deps: `pip install -e ".[dev]"` (direct dependencies, from `pyproject.toml`).
+  `requirements.txt` is an older full freeze that still lists the removed in-process
+  pipeline's heavy packages (`torch`, `langgraph`, ...); it was not regenerated.
 - Test: `pip install -e ".[dev]"` then `python -m pytest -v` (pytest 9.2.0,
   pytest-asyncio 1.5.0 installed; config in `pyproject.toml`).
 - Run: `python -m src.server` (before 2026-11-20: `python main.py`) — starts a Streamable HTTP MCP server at
@@ -609,19 +639,20 @@ numbered, per the usual convention.)
 - Copy `.env.example` to `.env` and fill in real values:
   - `TAVILY_API_KEY` — only for `custom_web_search(provider='tavily')`;
     `provider='duckduckgo'` (the default) needs no key.
-  - `DATABASE_URL`/`NEON_BRANCH`, `REDIS_URL`, `AWS_PROFILE`/`AWS_REGION`/
-    `BEDROCK_CHAT_MODEL_ID` — required for `text_to_sql` (real Bedrock +
-    Neon + Redis needed at call time). Already populated with working
-    values in this project's own `.env` — nothing further to configure.
-  - `rag_store.db` (this project's root) must be populated for
-    `text_to_sql` to generate correct SQL — copy an already-ingested one
-    or run `python -m scripts.ingest_knowledge` from inside
-    `rag-text-to-sql/`. See "Adding `text_to_sql`" above.
+  - `TEXT_TO_SQL_API_KEY` (required) and `TEXT_TO_SQL_API_URL` (default
+    `http://localhost:8000`) — for `text_to_sql`, which calls the separate
+    text-to-SQL service (start that service first). The model, database and
+    knowledge-store settings (Bedrock, Neon, `rag_store.db`) belong to that
+    service, not to this server. (Before 2026-11-21 this server needed them
+    itself.)
 
 ## Known gaps / deliberately deferred (be honest, don't hide these)
-- Tests: `get_current_time` (8), `custom_web_search` (11) and server-level
-  checks in `tests/test_server.py` (6) — 25 passing 2026-11-20. `text_to_sql`
-  and the Host/Origin guard are untested. `src/server.py` uses the default
+- Tests: `get_current_time` (8), `custom_web_search` (11), `text_to_sql` (22),
+  `src/config.py` (17) and server-level checks in `tests/test_server.py` (6) — 64
+  passing 2026-11-21. The
+  Host/Origin guard is untested. The 13 pytest `DeprecationWarning`s come from the
+  `langsmith` pytest plugin in the venv (`-p no:langsmith_plugin` silences them),
+  not from this code. `src/server.py` uses the default
   `on_duplicate` (a repeated tool name only logs a warning); setting
   `on_duplicate="error"` there is undecided.
 - No auth/security hardening on the Streamable HTTP server yet — first pass is

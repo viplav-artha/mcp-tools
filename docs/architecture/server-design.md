@@ -1,6 +1,6 @@
 # Server design
 
-This repository owns one thing: an MCP server that exposes tools to clients over Streamable HTTP. It is a protocol adapter. Each tool's actual work is either trivial and local (`get_current_time`), a call to a public search service (`custom_web_search`), or delegated to a separate text-to-SQL pipeline that this repository does not own (`text_to_sql`). Model choice, conversation state and tool-selection logic belong to the connecting client, not to this server.
+This repository owns one thing: an MCP server that exposes tools to clients over Streamable HTTP. It is a protocol adapter. Each tool's actual work is either trivial and local (`get_current_time`), a call to a public search service (`custom_web_search`), or delegated over HTTP to a separate text-to-SQL service that this repository does not own (`text_to_sql`). Model choice, conversation state and tool-selection logic belong to the connecting client, not to this server.
 
 See [Tools](../tools.md) for the per-tool contract.
 
@@ -8,7 +8,7 @@ See [Tools](../tools.md) for the per-tool contract.
 
 ### System overview
 
-Solid lines are implemented. Dashed lines and shaded nodes are planned and not built; see [Planned: per-user authentication](#planned-per-user-authentication) and [Planned `text_to_sql` integration change](#planned-text_to_sql-integration-change).
+Solid lines are implemented. Dashed lines and shaded nodes are planned and not built; see [Planned: per-user authentication](#planned-per-user-authentication).
 
 ```mermaid
 flowchart TD
@@ -38,15 +38,14 @@ flowchart TD
     end
 
     subgraph cfg["Configuration: .env / environment"]
-        env["HOST, PORT, CORS_ALLOWED_ORIGINS, MCP_ALLOWED_HOSTS, TLS_CERT_FILE, TLS_KEY_FILE, TAVILY_API_KEY"]
+        env["HOST, PORT, CORS_ALLOWED_ORIGINS, MCP_ALLOWED_HOSTS, TLS_CERT_FILE, TLS_KEY_FILE, TAVILY_API_KEY, TEXT_TO_SQL_API_URL, TEXT_TO_SQL_API_KEY"]
     end
 
     subgraph ext["External systems"]
         zi["zoneinfo (standard library)"]
         ddg["DuckDuckGo via ddgs"]
         tav["Tavily search API via httpx (optional key)"]
-        pipe["Text-to-SQL pipeline (called in-process today)"]
-        infra["Model endpoint, financial database, knowledge store"]
+        t2s["Text-to-SQL service: POST /query over httpx, X-API-Key header"]
     end
 
     clients -->|"MCP over Streamable HTTP"| app
@@ -54,12 +53,10 @@ flowchart TD
     t1 --> zi
     t2 -->|"provider=duckduckgo (default)"| ddg
     t2 -->|"provider=tavily"| tav
-    t3 --> pipe --> infra
+    t3 -->|"HTTP, 60 s timeout"| t2s
 
     kc["Keycloak sign-in (planned)"]:::planned
-    api["text-to-SQL service API (planned)"]:::planned
     kc -.->|"planned: verify per-user token"| guard
-    t3 -.->|"planned: replaces in-process call"| api
 
     classDef planned fill:#eee,stroke:#888,stroke-dasharray: 5 5,color:#444
 ```
@@ -92,8 +89,8 @@ sequenceDiagram
         else arguments valid
             F->>T: await tool(**arguments)
             opt tool needs an external service
-                T->>X: DuckDuckGo, Tavily or text-to-SQL pipeline
-                Note over T,X: blocking calls run in a worker thread via asyncio.to_thread, and Tavily uses async httpx
+                T->>X: DuckDuckGo, Tavily or the text-to-SQL service
+                Note over T,X: the blocking DuckDuckGo call runs in a worker thread via asyncio.to_thread, while Tavily and the text-to-SQL service use async httpx
                 X-->>T: result or error
             end
             alt tool returns
@@ -127,7 +124,7 @@ flowchart LR
 | `src/tools/__init__.py` | `register_all(mcp)`, the one explicit list of tool modules |
 | `src/tools/get_current_time.py` | The `get_current_time` function and its `register(mcp)` |
 | `src/tools/web_search.py` | The `custom_web_search` function, its two provider helpers and its `register(mcp)` |
-| `src/tools/text_to_sql.py` | The `text_to_sql` function, its `register(mcp)`, and the only integration point with the text-to-SQL pipeline |
+| `src/tools/text_to_sql.py` | The `text_to_sql` function, its `register(mcp)`, and the only integration point with the text-to-SQL service |
 
 Import direction is one-way: `src/server.py` imports `register_all` from `src/tools`, which imports the tool modules; `register_all(mcp)` calls each module's `register(mcp)`. Tool modules import nothing from `src/server.py`; they receive the instance as an argument, so there is no circular import and no registration by import side effect. Tool functions stay plain module-level functions (registered with `mcp.tool()(fn)` inside `register`), so tests can import and call them directly without a server.
 
@@ -142,7 +139,7 @@ Adding a tool means creating a file under `src/tools/` with a typed function and
 3. The Host and Origin guard (`host_origin_protection=True`) checks the `Host` header against localhost plus `MCP_ALLOWED_HOSTS`, and any `Origin` header against `CORS_ALLOWED_ORIGINS`. Failures return `421` (Host) or `403` (Origin).
 4. `CORSMiddleware` adds response headers for origins in `CORS_ALLOWED_ORIGINS`.
 5. The framework routes the call to the registered tool function and validates arguments against the generated schema.
-6. The tool runs. Blocking work (DuckDuckGo search, the text-to-SQL call) is moved to a worker thread with `asyncio.to_thread`; the Tavily call is natively async through `httpx`.
+6. The tool runs. The blocking DuckDuckGo search is moved to a worker thread with `asyncio.to_thread`; the Tavily and text-to-SQL calls are natively async through `httpx`.
 7. The return value, or an exception turned into a tool error, goes back to the client.
 
 ## Framework
@@ -172,31 +169,36 @@ This replaces the earlier approach (commit `1214240`, 2026-09-11) of disabling D
 | `MCP_ALLOWED_HOSTS` | unset | Comma-separated extra `Host` header values the guard accepts; unset means localhost only |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | unset | When both are set the server serves HTTPS; when unset it serves plain HTTP |
 | `TAVILY_API_KEY` | unset | Required only for `custom_web_search(provider="tavily")` |
+| `TEXT_TO_SQL_API_URL` | `http://localhost:8000` | Base URL of the text-to-SQL service; the tool posts to `<URL>/query` |
+| `TEXT_TO_SQL_API_KEY` | unset | Sent as the `X-API-Key` header. Required: the tool raises `TEXT_TO_SQL_API_KEY not configured` without it |
 
-`.env` is loaded with `python-dotenv` and is git-ignored. Only `.env.example`, which holds placeholders, is tracked. Secrets are named here by variable only. The `text_to_sql` tool has additional variables; they are not listed because that integration is changing (below).
+`.env` is loaded with `python-dotenv` and is git-ignored. Only `.env.example`, which holds placeholders, is tracked. Secrets are named here by variable only. The `text_to_sql` variables are in the table above and in the section below.
 
-## Planned `text_to_sql` integration change
+## `text_to_sql` service integration
 
-Status: **Planned, not implemented.** No API endpoint, contract, authentication scheme or date has been decided or recorded in this repository.
+Status: **Implemented 2026-11-21.** `src/tools/text_to_sql.py` calls a separate text-to-SQL service over HTTP. It no longer imports the pipeline in-process.
 
-Today `src/tools/text_to_sql.py` calls the text-to-SQL pipeline in-process, which makes the pipeline's whole dependency stack and its infrastructure configuration part of this server's installation. The intended direction is to run the pipeline as a separate service behind an API and have this tool call that API instead.
+Contract, as observed against a local instance of the service and read from its route code:
 
-What would stay the same:
+- Request: `POST {TEXT_TO_SQL_API_URL}/query`, JSON body `{"question": "<text>"}`, header `X-API-Key: {TEXT_TO_SQL_API_KEY}`.
+- Success: HTTP 200 with a JSON object containing `final_answer`, `generated_sql`, `sql_result`, `company`, and the error fields `company_detection_error`, `validation_error`, `execution_error` (null when absent). Validation and execution errors arrive inside a 200 body.
+- Company not recognised: HTTP 404 with `{"detail": "<message>"}`. The tool passes that message on. A bare `Not Found` is treated as a wrong URL.
+- Bad credentials: 401 or 403. Malformed request: 422.
 
-- The tool's name, its `question: str` parameter and its description, so existing client configurations keep working.
-- The `asyncio`-friendly shape of the tool. An HTTP client call would be natively async, so the worker-thread wrapper would no longer be needed for this tool.
-- The tool-error convention: failures reported by the service surface to the model as `ValueError` messages.
+Behavior built into the tool:
 
-What would change:
+- A fresh `httpx.AsyncClient` per call, 60 second timeout (`REQUEST_TIMEOUT_SECONDS`), no retries. A shared client with a common error-mapping layer is still planned.
+- Error messages are fixed strings that never include the key, the URL or a response body; the only service text passed through is the user-facing `detail` or error field (full table in [Tools](../tools.md#errors)).
+- The missing-key check happens before any request.
 
-- The in-process pipeline dependency and its heavy transitive packages would leave this repository's requirements.
-- The model, database and knowledge-store settings would move to the service. This server would instead need the service's address and whatever credential the service requires.
-- The tool would gain network failure modes (timeouts, unavailable service, non-2xx responses) that need explicit handling and a decision on retries.
-- The service's request and response shapes, including how it reports the three failure classes the tool maps today, are undefined. They need to be fixed before the tool is rewritten.
+Effects on this repository:
 
-All of the change is contained in `src/tools/text_to_sql.py`, which is the only file that touches the pipeline. `src/server.py` and the other tools are unaffected.
+- `src/tools/text_to_sql.py` is the only file that changed in `src/`. The tool's name, `question: str` parameter and description are unchanged, so existing client configurations keep working.
+- Importing `src.server` no longer imports the pipeline, `torch` or `langsmith` (checked with `sys.modules`).
+- `pyproject.toml` never listed the pipeline. The `rag-text-to-sql` git submodule and the `-e ./rag-text-to-sql` line in `requirements.txt` were removed on 2026-11-21 (the submodule had no local changes and no unpushed commits; the running service uses a separate clone). `requirements.txt` still lists the pipeline's heavy packages (`torch`, `langgraph`, `sqlalchemy`, `psycopg` and others), which nothing in this repository imports; it was not regenerated, and `pyproject.toml` is the accurate list of direct dependencies.
+- The tool's `X-API-Key` credential is a shared service key, not a per-user identity. The service does not receive who the caller is. Per-user authentication on this server is still planned (below).
 
-Documenting this plan does not authorize the migration. No owner or review date is assigned.
+Verified 2026-11-21 against a local service: a correct revenue answer through the real tool, the company-not-recognised message, the credentials message for a wrong key, and the unavailable message for a closed port. Concurrency was checked directly against the service with 1, 4 and 8 simultaneous requests: all returned 200 and the correct figure, with total times of 16.6, 10.9 and 13.9 seconds (a small sample taken while another client was also using the service). Not verified: a deployed instance, the service's behavior at higher concurrency or under Bedrock rate limits, and 5xx responses from the real service.
 
 ## Known gaps
 
@@ -204,7 +206,7 @@ Documenting this plan does not authorize the migration. No owner or review date 
 - **Host and Origin allowlists must be kept accurate.** The guard is on, but `MCP_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` have to list every address and browser origin clients really use.
 - **`CORS_ALLOWED_ORIGINS` must stay an explicit list.** `*` was used briefly during testing and was replaced by the allowlist; it should not return once the server is reachable beyond the local machine.
 - **TLS is optional and manually provisioned.** The repository serves HTTPS only when a certificate and key are supplied. The self-signed pair used for sandbox testing is git-ignored (`*.pem`) and tied to one environment's address.
-- **Partial automated test coverage.** `tests/` covers `get_current_time` and `custom_web_search`. `tests/test_server.py` covers server imports and tool registration. There are no tests for `text_to_sql` or the Host/Origin guard.
+- **Partial automated test coverage.** `tests/` covers all three tools and server-level registration. There are no tests for the Host/Origin guard.
 - **No licence** has been chosen.
 
 ## Testing
@@ -222,9 +224,11 @@ python -m pytest -v
 
 An autouse fixture makes any real DuckDuckGo or `httpx` call fail and replaces `TAVILY_API_KEY` with a dummy value. This matters because `load_dotenv()` runs at import, so a developer's real key is otherwise present during tests. All 19 tests in `tests/` passed on 2026-11-20. The tool was temporarily broken four ways (default provider, missing-key check removed, result count changed, header format changed) and a careless test without a fake was added; each was caught and the files were restored.
 
+`tests/test_text_to_sql.py` has 22 test cases (counting parametrized values) for `text_to_sql`, with no network access: the service is replaced by an `httpx.MockTransport`. Cases: the success format, the request (method, URL, `X-API-Key` header, JSON body), a trailing slash on the base URL, the default URL, each of the three error fields raised as `ValueError` and their precedence, the missing-key error raised before any request, timeout and connection failure messages, 401/403/500/422 messages that must not contain the key, URL or response body, the 404 `detail` pass-through and the generic 404, three malformed 200 responses, and the error text reaching a client through `fastmcp.Client`. An autouse fixture makes any real `httpx` call fail and replaces the key and URL with dummies. The tool was temporarily broken four ways (header dropped, response body leaked into a message, error order swapped, timeout not caught); each was caught and the file was restored.
+
 `tests/test_server.py` has 6 test cases that check the server as a whole, using the in-memory `fastmcp` client and no network: `src.server` imports cleanly and is named `tools`; the registered tool names equal the set of public functions defined in every module file under `src/tools/` (discovered with `pkgutil` and `inspect`, so a new tool needs no test edit; this catches a defined-but-unregistered function, an unlisted module, and a registered name with no function; it relies on helpers starting with an underscore and the tool name equalling the function name); every module in `src/tools/` is listed in `_MODULES`; every listed module has a callable `register`; no two tools share a name; and every tool has a non-empty description and an object schema. The name check builds a fresh `FastMCP(name="strict", on_duplicate="error")` and runs `register_all` on it. `src/server.py` itself uses the library default, which on a repeated tool name only logs a warning (`Component already exists`) and carries on; whether to set `on_duplicate="error"` there is undecided. All 25 tests passed on 2026-11-20. The server was temporarily broken four ways (a module removed from `_MODULES`, an unlisted module file added, a module listed twice, a tool without a docstring) and the test for tool discovery was additionally checked against a defined-but-unregistered function; the matching tests failed each time and the files were restored.
 
-The tests do not cover the `text_to_sql` tool or the HTTP Host/Origin guard, and do not exercise the real DuckDuckGo or Tavily services or confirm Tavily's response shape against its documentation. Lowercase zone names (`asia/kolkata`) and zones with daylight saving are deliberately not asserted: the first depends on the host file system's case sensitivity, the second on the date. Importing any `src.tools` module currently also imports the text-to-SQL pipeline through `src/tools/__init__.py`, which is why test runs print dependency deprecation warnings.
+The tests do not cover the HTTP Host/Origin guard, and do not exercise the real DuckDuckGo or Tavily services or confirm Tavily's response shape against its documentation. Lowercase zone names (`asia/kolkata`) and zones with daylight saving are deliberately not asserted: the first depends on the host file system's case sensitivity, the second on the date. Test runs print 13 `DeprecationWarning`s that come from the `langsmith` pytest plugin installed in the virtual environment (it registers itself automatically; running `python -m pytest -p no:langsmith_plugin` gives a run with no warnings, and none are raised by this repository's code). Earlier versions of this document attributed them to importing the pipeline; that was wrong.
 
 ## Verification
 

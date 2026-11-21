@@ -51,7 +51,13 @@ graphs so the project's history and structure are visible at a glance.
 [15] tests/test_web_search.py
      |
      v
-[16] tests/test_server.py   <-- latest
+[16] tests/test_server.py
+     |
+     v
+[17] src/tools/text_to_sql.py rewritten (HTTP call) + tests/test_text_to_sql.py
+     |
+     v
+[18] src/config.py + tests/test_config.py   <-- latest
 ```
 
 ## Routes Graph (import / dependency connections)
@@ -75,16 +81,21 @@ imports the three tool modules — `src/tools/get_current_time.py` (node 3,
 Timeline `[5]`), `src/tools/web_search.py` (node 4, Timeline `[7]`) and
 `src/tools/text_to_sql.py` (node 5, Timeline `[10]`) — and calls each one's
 `register(mcp)`. Tool modules import nothing from `src/server.py`.
-`text_to_sql.py` additionally imports `run_query` from the externally-installed
-`rag-text-to-sql` package (not itself a node in this graph — it's a separate
-project's own codebase, same reasoning as why `fastmcp`/`httpx`/`ddgs` aren't
-nodes here either). `tests/test_get_current_time.py` is Routes Graph node 6
+Since 2026-11-21 `text_to_sql.py` no longer imports `rag-text-to-sql`: it calls a
+text-to-SQL service over HTTP with `httpx`, like `web_search.py` does for Tavily
+(earlier it imported `run_query` from that package, which was not a node in this
+graph for the same reason `fastmcp`/`httpx`/`ddgs` are not). `tests/test_get_current_time.py` is Routes Graph node 6
 (Timeline `[14]`): it imports `get_current_time` directly from node 3, without
 going through `src/server.py`. `tests/test_web_search.py` is node 7 (Timeline
 `[15]`): it imports `custom_web_search` and `TAVILY_SEARCH_URL` from node 4, and
 `mcp` from node 1 for its two protocol-level cases. `tests/test_server.py` is
 node 8 (Timeline `[16]`): it imports `mcp` from node 1 and `_MODULES` and
-`register_all` from node 2.
+`register_all` from node 2. `tests/test_text_to_sql.py` is node 9 (Timeline
+`[17]`): it imports `text_to_sql` from node 5, `DEFAULT_TEXT_TO_SQL_API_URL` from
+node 10 and `mcp` from node 1. `src/config.py` is node 10 (Timeline `[18]`): it
+imports nothing from this repository; `src/server.py`, `web_search.py` and
+`text_to_sql.py` import `get_settings` from it. `tests/test_config.py` is node 11
+(Timeline `[18]`, same step as node 10).
 
 Path note: `tools/` was moved to `src/tools/` on 2026-11-20 (with an empty
 `src/__init__.py`). The graph below uses the current paths; the Timeline and
@@ -100,6 +111,9 @@ graph TD
     n6["[6] tests/test_get_current_time.py"]
     n7["[7] tests/test_web_search.py"]
     n8["[8] tests/test_server.py"]
+    n9["[9] tests/test_text_to_sql.py"]
+    n10["[10] src/config.py"]
+    n11["[11] tests/test_config.py"]
     n3 -->|register| n2
     n4 -->|register| n2
     n5 -->|register| n2
@@ -108,6 +122,13 @@ graph TD
     n1 -->|mcp| n7
     n1 -->|mcp| n8
     n2 -->|_MODULES, register_all| n8
+    n5 -->|text_to_sql| n9
+    n1 -->|mcp| n9
+    n10 -->|get_settings| n1
+    n10 -->|get_settings| n4
+    n10 -->|get_settings| n5
+    n10 -->|Settings, get_settings, DEFAULT_TEXT_TO_SQL_API_URL| n11
+    n10 -->|DEFAULT_TEXT_TO_SQL_API_URL| n9
     n2 -->|register_all| n1
 ```
 
@@ -418,3 +439,62 @@ chat and in CLAUDE.md, not here).
   removing a module from `_MODULES`, adding an unlisted module file, listing a
   module twice and removing a docstring; the matching tests failed each time,
   and everything was restored.
+
+### [17] src/tools/text_to_sql.py (rewritten) and tests/test_text_to_sql.py
+- Motive: the in-process pipeline made this server install `torch`, `langgraph`,
+  a database driver and a local SQLite store, and made every call hold a worker
+  thread for about ten seconds, which caps concurrent users at the thread pool
+  size. The pipeline now runs as a separate service, so this tool only forwards
+  the question over HTTP.
+- Logic: `POST {TEXT_TO_SQL_API_URL}/query` with `{"question": ...}` and an
+  `X-API-Key` header from `TEXT_TO_SQL_API_KEY`, 60 second timeout, one
+  `httpx.AsyncClient` per call, no retries. No key raises `ValueError` before
+  any request. Timeout, connection failure, 401/403, other non-200 statuses and
+  a malformed 200 body each raise `ValueError` with a fixed message that never
+  contains the key, URL or response body. HTTP 404 with a string `detail` (the
+  service's "company not recognised" answer, found by calling it with an
+  off-topic question) is raised with that text; a bare "Not Found" stays
+  generic. A 200 body with `company_detection_error`, `validation_error` or
+  `execution_error` set raises that text, in that order. The tests (22 cases)
+  use `httpx.MockTransport` with an autouse fixture that forbids real network
+  calls and replaces the key and URL. Verified by dropping the header, leaking
+  the body into a message, swapping the error order and not catching the timeout;
+  each was caught and restored. Also run live against a local service: correct
+  answer, company-not-recognised message, wrong-key message, closed-port
+  message. `requirements.txt` and the `rag-text-to-sql` submodule were left as
+  they are; the server no longer needs them.
+
+### [18] src/config.py and tests/test_config.py
+- Motive: environment variables were read in three places with `os.getenv`,
+  each with its own default and no validation, and `load_dotenv()` was called in
+  three files. A bad value (a non-numeric `PORT`) failed with a bare `ValueError`,
+  and `CORS_ALLOWED_ORIGINS=*` was accepted although the documentation says it
+  must not be used on a reachable server. One typed settings class gives one
+  list of every variable, defaults in one place, and a startup failure with a
+  message that names the variable.
+- Logic: `Settings` is a `pydantic_settings.BaseSettings` with fields named after
+  the variables (case-insensitive). `load_dotenv()` runs once at import and copies
+  `.env` into `os.environ`; `Settings` reads only the environment (no `env_file`),
+  so a variable removed from the environment in a test stays removed.
+  `get_settings()` builds a new `Settings` on each call (no cache) so tests can
+  change the environment between calls; `main()` calls it first so a bad value
+  stops startup. Validators: comma-separated lists are split and trimmed (with
+  `NoDecode`, otherwise pydantic expects JSON); blank strings become `None`;
+  the service URL loses a trailing slash; `*` in the origins is rejected; the two
+  TLS files must both be set or both empty; `PORT` is 1 to 65535. The two API
+  keys are `SecretStr`, and `hide_input_in_errors=True` stops validation errors
+  from printing raw values: without it the TLS-pair error printed part of the
+  whole input, which included a real key. 17 test cases in `tests/test_config.py`;
+  an autouse fixture removes every settings variable first. Verified by breaking
+  the wildcard check, the TLS pair check, the no-cache rule, the secret type and
+  the hide-input option; each was caught and restored. The server was also
+  started for real (200, 421 and 403 as before) and three bad environments
+  failed at startup with clear messages.
+
+- Removal of the `rag-text-to-sql` submodule (2026-11-21): after the HTTP rewrite
+  nothing imports it. Checked first that the submodule had no local changes, no
+  unpushed commits and no stashes, and that the running service used a different
+  directory. Ran `git submodule deinit -f`, `git rm -f` and removed
+  `.git/modules/rag-text-to-sql`, then `pip uninstall rag-text-to-sql`. Removed the
+  `-e ./rag-text-to-sql` line from `requirements.txt`; the rest of that file was not
+  regenerated. The empty `.gitmodules` file left behind was then removed with `git rm`.

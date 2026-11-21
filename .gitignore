@@ -61,19 +61,16 @@ Thumbs.db
 reference-tools-repo/
 openwebui-venv/
 
-# rag-text-to-sql (tool branch) is a git submodule now (see .gitmodules),
-# NOT gitignored — its pointer/commit reference is tracked, so a fresh
-# clone with `git clone --recurse-submodules` (or `git submodule update
-# --init`) fetches the actual code automatically.
+# rag-text-to-sql was a git submodule here until 2026-11-21. text_to_sql now
+# calls it as a separate HTTP service, so it is no longer part of this repo.
 
 # Open WebUI runtime state (secret key, local sqlite db, uploads) — not part of this project
 .webui_secret_key
 data/
 webui.db
 
-# Local RAG knowledge store for the text_to_sql tool (rag-text-to-sql's
-# rag_store.db, copied in from an already-ingested instance) — environment
-# data, not source code; re-copy or re-run ingest_knowledge.py to recreate.
+# Local database files — environment data, not source code. (This server no
+# longer uses one; kept so a stray rag_store.db or Open WebUI db is never committed.)
 *.db
 *.sqlite3
 
