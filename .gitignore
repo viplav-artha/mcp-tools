@@ -74,3 +74,6 @@ webui.db
 *.db
 *.sqlite3
 
+
+# Local server logs, pid files and CA bundle (start-all.sh)
+.run/

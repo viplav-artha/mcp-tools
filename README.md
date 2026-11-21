@@ -58,19 +58,19 @@ installed for it; see "Setting up `text_to_sql`" below.
 cp .env.example .env
 ```
 
-Edit `.env` if needed — every variable has a working default:
+Edit `.env` — most variables have a working default, but **authentication does not**: set `AUTH_STATIC_TOKENS` (or `AUTH_REQUIRED=false` for local development) or the server will not start:
 
 | Variable | Default | Needed for |
 |---|---|---|
 | `TAVILY_API_KEY` | _(none)_ | only `custom_web_search(provider="tavily")` |
 | `TEXT_TO_SQL_API_KEY` | _(none)_ | `text_to_sql`; the call fails with "not configured" without it |
 | `TEXT_TO_SQL_API_URL` | `http://localhost:8000` | where the text-to-SQL service listens |
+| `AUTH_REQUIRED` | `true` | whether `/mcp` needs a bearer token. **The server refuses to start** with this true and no tokens set; use `false` only for local development |
+| `AUTH_STATIC_TOKENS` | _(none)_ | JSON object of tokens: `{"<token>": {"client_id": "<name>", "scopes": ["search"]}}`, tokens at least 16 characters. Required unless `AUTH_REQUIRED=false` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8080` | letting a browser-based client (e.g. Open WebUI) call this server — see below |
 | `MCP_ALLOWED_HOSTS` | _(none)_ | extra `Host` values accepted besides localhost, e.g. a VM IP or public domain — required when clients reach the server by any other address |
 | `HOST` | `0.0.0.0` | which interface the server binds to |
 | `PORT` | `8100` | which port the server listens on |
-
-All of these are defined and validated in `src/config.py`. An invalid value stops the server at startup with a message naming the variable: a non-numeric or out-of-range `PORT`, `*` in `CORS_ALLOWED_ORIGINS`, or only one of `TLS_CERT_FILE` / `TLS_KEY_FILE`.
 
 ### 3. Start the server
 
@@ -94,6 +94,31 @@ TEXT_TO_SQL_API_KEY=<the key that service expects in X-API-Key>
 
 The timeout is 60 seconds (`REQUEST_TIMEOUT_SECONDS` in `src/tools/text_to_sql.py`). Without the
 key the tool returns an error saying so, without making a request.
+
+## Authentication
+
+Every request to `/mcp` must carry `Authorization: Bearer <token>`, where the token is one of the keys in `AUTH_STATIC_TOKENS`. Without a valid token the server answers `401` and runs nothing. Generate a token with:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+and put it in `.env`:
+
+```bash
+AUTH_STATIC_TOKENS={"<the token>":{"client_id":"your-name","scopes":["search"]}}
+```
+
+Check it (HTTPS when `TLS_CERT_FILE` is set; `-k` skips verification of the self-signed certificate):
+
+```bash
+curl -sk -o /dev/null -w "%{http_code}\n" -X POST https://127.0.0.1:8100/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer <the token>" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+```
+
+`200` means the token was accepted, `401` means it was not. MCP clients (Claude Code, Open WebUI, `mcp-remote`) must be configured to send the header; how to do that for each client has not been verified yet.
 
 ## Connecting a client
 
@@ -156,11 +181,12 @@ window alone doesn't reload it).
 
 - [Tools](docs/tools.md) — the contract of each tool.
 - [Server design](docs/architecture/server-design.md) — components, request path, framework, known gaps.
+- [Running locally](docs/running-locally.md) — commands to start the MCP server, LiteLLM and Open WebUI in three terminals, and the Open WebUI settings that must match.
 
 ## Known gaps
 
 - Tests so far cover `get_current_time` and `custom_web_search` (`tests/`); the server-level checks (imports, tool registration) are in `tests/test_server.py`; `text_to_sql` and the HTTP Host/Origin guard are untested. Run with `python -m pytest` after `pip install -e ".[dev]"`.
-- No auth/security hardening beyond CORS — this is a learning project, not a production server.
+- Authentication is step 1 of 3: a fixed table of bearer tokens in `.env` (plain text, no expiry, no revocation). No tool checks scopes yet, so any valid token can call every tool. Step 2 (signed JWTs) and step 3 (scopes per tool) are not built. See `docs/architecture/server-design.md`.
 - No license chosen yet.
 - `text_to_sql` depends on a separate service being up and on a shared `X-API-Key`; there is no
   retry, no per-user identity passed to the service, and no tested behavior against a deployed

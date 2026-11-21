@@ -57,7 +57,7 @@ graphs so the project's history and structure are visible at a glance.
 [17] src/tools/text_to_sql.py rewritten (HTTP call) + tests/test_text_to_sql.py
      |
      v
-[18] src/config.py + tests/test_config.py   <-- latest
+[18] src/auth.py + tests/conftest.py + tests/test_auth.py   <-- latest
 ```
 
 ## Routes Graph (import / dependency connections)
@@ -91,11 +91,13 @@ going through `src/server.py`. `tests/test_web_search.py` is node 7 (Timeline
 `mcp` from node 1 for its two protocol-level cases. `tests/test_server.py` is
 node 8 (Timeline `[16]`): it imports `mcp` from node 1 and `_MODULES` and
 `register_all` from node 2. `tests/test_text_to_sql.py` is node 9 (Timeline
-`[17]`): it imports `text_to_sql` from node 5, `DEFAULT_TEXT_TO_SQL_API_URL` from
-node 10 and `mcp` from node 1. `src/config.py` is node 10 (Timeline `[18]`): it
-imports nothing from this repository; `src/server.py`, `web_search.py` and
-`text_to_sql.py` import `get_settings` from it. `tests/test_config.py` is node 11
-(Timeline `[18]`, same step as node 10).
+`[17]`): it imports `text_to_sql` from node 5 and `mcp` from node 1.
+`src/auth.py` is node 10 (Timeline `[18]`): it imports nothing from this
+repository; `src/server.py` imports `build_auth` from it. `tests/test_auth.py` is
+node 11 (same Timeline step): it imports `build_auth`, `AuthConfigError` and
+`MIN_TOKEN_LENGTH` from node 10, `register_all` from node 2, and imports and
+reloads `src.server` (node 1). `tests/conftest.py` has no imports from this
+repository, so it is not a node.
 
 Path note: `tools/` was moved to `src/tools/` on 2026-11-20 (with an empty
 `src/__init__.py`). The graph below uses the current paths; the Timeline and
@@ -112,8 +114,8 @@ graph TD
     n7["[7] tests/test_web_search.py"]
     n8["[8] tests/test_server.py"]
     n9["[9] tests/test_text_to_sql.py"]
-    n10["[10] src/config.py"]
-    n11["[11] tests/test_config.py"]
+    n10["[10] src/auth.py"]
+    n11["[11] tests/test_auth.py"]
     n3 -->|register| n2
     n4 -->|register| n2
     n5 -->|register| n2
@@ -124,11 +126,10 @@ graph TD
     n2 -->|_MODULES, register_all| n8
     n5 -->|text_to_sql| n9
     n1 -->|mcp| n9
-    n10 -->|get_settings| n1
-    n10 -->|get_settings| n4
-    n10 -->|get_settings| n5
-    n10 -->|Settings, get_settings, DEFAULT_TEXT_TO_SQL_API_URL| n11
-    n10 -->|DEFAULT_TEXT_TO_SQL_API_URL| n9
+    n10 -->|build_auth| n1
+    n10 -->|build_auth, AuthConfigError, MIN_TOKEN_LENGTH| n11
+    n2 -->|register_all| n11
+    n1 -->|src.server module| n11
     n2 -->|register_all| n1
 ```
 
@@ -464,32 +465,34 @@ chat and in CLAUDE.md, not here).
   message. `requirements.txt` and the `rag-text-to-sql` submodule were left as
   they are; the server no longer needs them.
 
-### [18] src/config.py and tests/test_config.py
-- Motive: environment variables were read in three places with `os.getenv`,
-  each with its own default and no validation, and `load_dotenv()` was called in
-  three files. A bad value (a non-numeric `PORT`) failed with a bare `ValueError`,
-  and `CORS_ALLOWED_ORIGINS=*` was accepted although the documentation says it
-  must not be used on a reachable server. One typed settings class gives one
-  list of every variable, defaults in one place, and a startup failure with a
-  message that names the variable.
-- Logic: `Settings` is a `pydantic_settings.BaseSettings` with fields named after
-  the variables (case-insensitive). `load_dotenv()` runs once at import and copies
-  `.env` into `os.environ`; `Settings` reads only the environment (no `env_file`),
-  so a variable removed from the environment in a test stays removed.
-  `get_settings()` builds a new `Settings` on each call (no cache) so tests can
-  change the environment between calls; `main()` calls it first so a bad value
-  stops startup. Validators: comma-separated lists are split and trimmed (with
-  `NoDecode`, otherwise pydantic expects JSON); blank strings become `None`;
-  the service URL loses a trailing slash; `*` in the origins is rejected; the two
-  TLS files must both be set or both empty; `PORT` is 1 to 65535. The two API
-  keys are `SecretStr`, and `hide_input_in_errors=True` stops validation errors
-  from printing raw values: without it the TLS-pair error printed part of the
-  whole input, which included a real key. 17 test cases in `tests/test_config.py`;
-  an autouse fixture removes every settings variable first. Verified by breaking
-  the wildcard check, the TLS pair check, the no-cache rule, the secret type and
-  the hide-input option; each was caught and restored. The server was also
-  started for real (200, 421 and 403 as before) and three bad environments
-  failed at startup with clear messages.
+### [18] src/auth.py, tests/conftest.py and tests/test_auth.py
+- Motive: until this step any client that could reach the port could list and call
+  every tool. The goal of this server is to learn how MCP authentication works, so
+  the first step uses only what `fastmcp` ships: a fixed table of bearer tokens
+  (`StaticTokenVerifier`). No identity service is involved.
+- Logic: `build_auth()` reads `AUTH_REQUIRED` and `AUTH_STATIC_TOKENS`. Auth is
+  required unless `AUTH_REQUIRED` is explicitly false (fail closed). An
+  unrecognised value raises `AuthConfigError`, so a typo cannot turn auth off.
+  With auth required and no tokens the function raises, `src/server.py` fails at
+  import, and the process exits before it listens. Tokens are a JSON object of
+  token to `client_id` and `scopes`; each token must be at least 16 characters;
+  error messages name the entry's position, never the token.
+  `FastMCP(name="tools", auth=build_auth())` makes `fastmcp` check
+  `Authorization: Bearer <token>` on `/mcp`: missing, malformed or unknown tokens
+  get 401 and no tool runs. Authentication is part of the HTTP layer, so the
+  in-memory client used by the other tests bypasses it; `tests/test_auth.py`
+  therefore sends real requests through an in-process ASGI transport, running the
+  app's lifespan. `tests/conftest.py` sets `AUTH_REQUIRED=false` for the test
+  session so the other files can import `src.server`. 39 cases. Two cases reload
+  the real `src.server` module; their first version imported it before setting the
+  environment, which passed in the full suite and failed when the file ran alone,
+  found while checking that the tests fail when the code is broken. Broken six
+  ways (fail-open default, typo treated as off, `auth=` not passed in the server,
+  length check removed, token leaked in an error, verifier accepting anything);
+  each was caught and restored. Run live over HTTPS: 401 for no or wrong token,
+  200 for both configured tokens, no start when unconfigured, 421 for a foreign
+  Host even with a valid token (the Host guard runs before the token check).
+  Not built: signed JWTs (step 2), scopes per tool (step 3).
 
 - Removal of the `rag-text-to-sql` submodule (2026-11-21): after the HTTP rewrite
   nothing imports it. Checked first that the submodule had no local changes, no
