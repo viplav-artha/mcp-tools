@@ -470,9 +470,25 @@ this):**
   client lists 3 tools and calls one; live server started with
   `python -m src.server` returns 200/200/421 for localhost/allowlisted/foreign
   Host and 200/403 for allowed/foreign Origin.
-- **Not implemented yet (planned):** Keycloak auth, scope tiers, shared API
-  client with safe error mapping, tests, `mask_error_details`. See
+- **Not implemented yet (planned):** auth steps 2 and 3 (signed JWTs, scopes per
+  tool), shared API client with safe error mapping, `mask_error_details`. The
+  earlier Keycloak plan was dropped on 2026-11-21: this server is for learning how
+  MCP auth works, so it uses fastmcp built-ins. See
   `docs/architecture/server-design.md`.
+
+**`text_to_sql` now calls an HTTP service (2026-11-21).** The sections above that
+describe wrapping `rag-text-to-sql` in-process (`run_query`, `asyncio.to_thread`,
+Bedrock/Neon/`rag_store.db` setup, the submodule as a runtime dependency) are
+superseded for the tool's behavior. `src/tools/text_to_sql.py` does
+`POST {TEXT_TO_SQL_API_URL}/query` (default `http://localhost:8000`) with
+`X-API-Key: $TEXT_TO_SQL_API_KEY`, 60 s timeout, fixed safe error messages, and
+passes on the service's 404 `detail` (company not recognised). Full contract and
+error table: `docs/tools.md`, `docs/architecture/server-design.md`. The
+`rag-text-to-sql` submodule and the `-e ./rag-text-to-sql` line in `requirements.txt`
+were **removed 2026-11-21** (the submodule was clean, nothing unpushed; the running
+service uses a separate sibling clone). `requirements.txt` still lists the pipeline's
+heavy packages (not regenerated); `pyproject.toml` is the accurate dependency list.
+The submodule sections earlier in this file are history.
 
 ## Planned build order
 1. Project init (repo, `.gitignore`, `README.md`, `.venv`, `requirements.txt`) — **DONE**
@@ -588,48 +604,83 @@ not started.
     `FastMCP(on_duplicate="error")`); every tool has a description and an object
     schema. Broken four ways to confirm it fails; restored.
 
+17. `src/tools/text_to_sql.py` rewritten to call the text-to-SQL service over
+    HTTP (see the 2026-11-21 section above), and `tests/test_text_to_sql.py`: 22
+    cases (parametrized values counted) with an `httpx.MockTransport` fake: success
+    format, request shape, URL handling, the three error fields and their order,
+    missing key before any request, timeout/connection/401/403/500/422 messages
+    that must not leak the key, URL or body, the 404 `detail` pass-through,
+    malformed 200 bodies, and the error text through `fastmcp.Client`. Broken four
+    ways to confirm it fails; restored.
+
+18. `src/auth.py`, `tests/conftest.py` and `tests/test_auth.py` — authentication
+    step 1 of 3 (2026-11-21). `build_auth()` returns fastmcp's
+    `StaticTokenVerifier` from `AUTH_STATIC_TOKENS` (JSON: token -> client_id +
+    scopes, tokens >= 16 chars) and `src/server.py` passes it as
+    `FastMCP(name="tools", auth=build_auth())`. **Fail closed:** `AUTH_REQUIRED`
+    defaults to true, and with no tokens configured the server raises
+    `AuthConfigError` at startup and never listens; an unrecognised
+    `AUTH_REQUIRED` value (a typo) is an error, never "off". `conftest.py` sets
+    `AUTH_REQUIRED=false` for the test session so other test files can import
+    `src.server`. `test_auth.py` (39 cases): config validation, real HTTP
+    requests through an in-process ASGI transport (401 for no/unknown/wrong-scheme
+    token, 200 for valid), and two cases that reload the real `src.server`. Key
+    finding: authentication is enforced by the HTTP layer only; the in-memory
+    `Client(mcp)` bypasses it. Broken six ways to confirm it fails; restored. The
+    first version of the two reload tests depended on test order (found when a
+    break test ran only this file); fixed. Live: `python -m src.server` over HTTPS
+    returned 401/401/200/200 and refused to start unconfigured. The Host guard runs
+    before the token check (foreign Host without token = 421). **Steps 2
+    (`JWTVerifier` with a generated RSA key pair, expiry/issuer/audience) and 3
+    (`require_scopes` per tool) are not built.** Keycloak is not planned here (this
+    server is for learning how MCP auth works).
+
+    **Records note (2026-11-21):** an earlier version of this file and of NOTES.md
+    recorded a step "18" for `src/config.py` and `tests/test_config.py` (typed
+    settings, 17 tests). Those files did not exist on disk and nothing imported
+    them, so the records were removed. Environment variables are still read with
+    `os.getenv` (config.py is not built).
+
 (`tools/__init__.py` (now `src/tools/__init__.py`) was originally created, as an empty package marker — not
 numbered, per the usual convention.)
 
 ## Environment
 - Activate venv: `source .venv/bin/activate`
-- Before `pip install -r requirements.txt`: clone
-  `git clone -b tool https://github.com/viplav-artha/rag-text-to-sql.git`
-  as a sibling directory (`rag-text-to-sql/`, git-ignored) — the `-e
-  ./rag-text-to-sql` line in `requirements.txt` needs it to already exist.
-- Install deps: `pip install -r requirements.txt` — now a genuinely heavy
-  set (was just `mcp`/`httpx`/`ddgs`/`python-dotenv`; `text_to_sql`'s
-  editable dependency adds `torch`, `sentence-transformers`, `langgraph`,
-  `langchain-aws`, `sqlalchemy`, `psycopg`, `redis` and their transitive
-  deps), pinned via `pip freeze`
+- Install deps: `pip install -e ".[dev]"` (direct dependencies, from `pyproject.toml`).
+  `requirements.txt` is an older full freeze that still lists the removed in-process
+  pipeline's heavy packages (`torch`, `langgraph`, ...); it was not regenerated.
 - Test: `pip install -e ".[dev]"` then `python -m pytest -v` (pytest 9.2.0,
   pytest-asyncio 1.5.0 installed; config in `pyproject.toml`).
 - Run: `python -m src.server` (before 2026-11-20: `python main.py`) — starts a Streamable HTTP MCP server at
-  `http://0.0.0.0:8100/mcp` (override with `HOST`/`PORT` env vars)
+  `http://0.0.0.0:8100/mcp` (override with `HOST`/`PORT` env vars; HTTPS when
+  `TLS_CERT_FILE`/`TLS_KEY_FILE` are set). **It refuses to start unless `.env` has
+  `AUTH_STATIC_TOKENS` (or `AUTH_REQUIRED=false` for local development).**
 - Copy `.env.example` to `.env` and fill in real values:
   - `TAVILY_API_KEY` — only for `custom_web_search(provider='tavily')`;
     `provider='duckduckgo'` (the default) needs no key.
-  - `DATABASE_URL`/`NEON_BRANCH`, `REDIS_URL`, `AWS_PROFILE`/`AWS_REGION`/
-    `BEDROCK_CHAT_MODEL_ID` — required for `text_to_sql` (real Bedrock +
-    Neon + Redis needed at call time). Already populated with working
-    values in this project's own `.env` — nothing further to configure.
-  - `rag_store.db` (this project's root) must be populated for
-    `text_to_sql` to generate correct SQL — copy an already-ingested one
-    or run `python -m scripts.ingest_knowledge` from inside
-    `rag-text-to-sql/`. See "Adding `text_to_sql`" above.
+  - `AUTH_STATIC_TOKENS` (JSON token table) and `AUTH_REQUIRED` (default true) —
+    see file 18.
+  - `TEXT_TO_SQL_API_KEY` (required) and `TEXT_TO_SQL_API_URL` (default
+    `http://localhost:8000`) — for `text_to_sql`, which calls the separate
+    text-to-SQL service (start that service first). The model, database and
+    knowledge-store settings (Bedrock, Neon, `rag_store.db`) belong to that
+    service, not to this server. (Before 2026-11-21 this server needed them
+    itself.)
 
 ## Known gaps / deliberately deferred (be honest, don't hide these)
-- Tests: `get_current_time` (8), `custom_web_search` (11) and server-level
-  checks in `tests/test_server.py` (6) — 25 passing 2026-11-20. `text_to_sql`
-  and the Host/Origin guard are untested. `src/server.py` uses the default
+- Tests: `get_current_time` (8), `custom_web_search` (11), `text_to_sql` (22),
+  `src/auth.py` and the HTTP auth layer (39) and server-level checks in
+  `tests/test_server.py` (6) — 86 passing 2026-11-21. The
+  Host/Origin guard is untested. The 13 pytest `DeprecationWarning`s come from the
+  `langsmith` pytest plugin in the venv (`-p no:langsmith_plugin` silences them),
+  not from this code. `src/server.py` uses the default
   `on_duplicate` (a repeated tool name only logs a warning); setting
   `on_duplicate="error"` there is undecided.
-- No auth/security hardening on the Streamable HTTP server yet — first pass is
-  about seeing MCP mechanics work, not production hardening. This now
-  explicitly includes MCP's own DNS-rebinding `Host` header protection,
-  deliberately disabled in `main.py` (see "Deploying/testing on another
-  machine" below) so the server accepts requests addressed to any
-  host/IP — fine for a local/VM demo, not for a real internet-facing deploy.
+- Authentication is step 1 of 3 (see file 18): static plain-text tokens in the
+  environment, no expiry, no revocation, no per-tool scopes (any valid token calls
+  every tool). The Host/Origin guard is on (the older note in "Deploying/testing on
+  another machine" about disabling it is superseded). Not yet verified: Claude
+  Code, Open WebUI or `mcp-remote` sending the `Authorization` header.
 - No license chosen yet for the public repo (README has a TODO for this).
 - `text_to_sql` pulls in a genuinely heavy dependency stack (`torch` alone
   is 100MB+) — a real jump from the other two tools' near-zero footprint,

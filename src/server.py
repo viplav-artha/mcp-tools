@@ -6,11 +6,13 @@ from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 
+from src.auth import build_auth
 from src.tools import register_all
 
 load_dotenv()
 
-mcp = FastMCP(name="tools")
+# Fail closed: building the server raises if auth is required but not configured.
+mcp = FastMCP(name="tools", auth=build_auth())
 register_all(mcp)
 
 

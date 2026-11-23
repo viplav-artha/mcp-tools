@@ -6,7 +6,7 @@ This server exposes three MCP tools over Streamable HTTP at `/mcp`. Each tool li
 | --- | --- | --- |
 | `get_current_time` | `src/tools/get_current_time.py` | None |
 | `custom_web_search` | `src/tools/web_search.py` | DuckDuckGo (default, no key); Tavily (optional, `TAVILY_API_KEY`) |
-| `text_to_sql` | `src/tools/text_to_sql.py` | A text-to-SQL pipeline with its own model, database and knowledge-store infrastructure |
+| `text_to_sql` | `src/tools/text_to_sql.py` | A separate text-to-SQL HTTP service (`TEXT_TO_SQL_API_URL`, `TEXT_TO_SQL_API_KEY`) |
 
 ## Error behavior
 
@@ -50,9 +50,9 @@ Answers a natural-language financial question by generating SQL, running it agai
 | --- | --- | --- | --- |
 | `question` | `str` | required | The question, for example "what was Futwork's total revenue in March 2026?" |
 
-The data currently covers a single company (Futwork). The pipeline detects the company from the question text; the tool does not take a company parameter.
+The data currently covers a single company (Futwork). The service detects the company from the question text; the tool does not take a company parameter.
 
-The tool returns the pipeline's final answer followed by the SQL that was run:
+The tool calls `POST {TEXT_TO_SQL_API_URL}/query` with the JSON body `{"question": ...}` and the header `X-API-Key: {TEXT_TO_SQL_API_KEY}`, using a 60 second timeout (`REQUEST_TIMEOUT_SECONDS`). `TEXT_TO_SQL_API_URL` defaults to `http://localhost:8000`. On success it returns the service's final answer followed by the SQL that was run:
 
 ```
 <final answer>
@@ -60,14 +60,27 @@ The tool returns the pipeline's final answer followed by the SQL that was run:
 (SQL used: <generated SQL>)
 ```
 
-The pipeline reports three failure classes in its result: company detection, SQL validation and SQL execution. The tool raises `ValueError` carrying the pipeline's message for each, checked in that order. Anything else, such as an upstream connection failure, propagates unwrapped.
+### Errors
 
-Each call is a fresh run. There is no caching in the tool. The call is blocking, so it is dispatched with `asyncio.to_thread` to keep the server's event loop free; a call takes on the order of seconds because it makes model and database round trips.
+Every failure is a `ValueError`, which the client sees as `Error calling tool 'text_to_sql': <message>`. None of the messages contains the key, the URL or a response body, except the service's own user-facing text noted below.
 
-Unlike the other two tools, this one cannot work without external infrastructure: a model endpoint, the financial database and a populated knowledge store. If the knowledge store is empty the pipeline does not fail; it can produce SQL without schema grounding, so an answer that looks wrong is worth checking against the returned SQL.
+| Condition | Message |
+| --- | --- |
+| `TEXT_TO_SQL_API_KEY` unset | `TEXT_TO_SQL_API_KEY not configured` (raised before any request) |
+| Timeout | `The text-to-SQL service timed out. Try again.` |
+| Connection failure | `The text-to-SQL service is unavailable. Try again later.` |
+| HTTP 401 or 403 | `The text-to-SQL service rejected this server's credentials.` |
+| HTTP 404 with a readable `detail` | The `detail` text, passed on unchanged. The service uses 404 for "could not determine which company the question refers to". A bare `Not Found` (wrong URL) is treated as the generic case below. |
+| Any other non-200 status (including 422) | `The text-to-SQL service failed (HTTP <status>).` |
+| 200 that is not JSON, not an object, or lacks `final_answer` or `generated_sql` | `The text-to-SQL service returned an unreadable response.` |
+| 200 with `company_detection_error`, `validation_error` or `execution_error` set | That field's text, checked in that order |
 
-How the tool reaches the pipeline is being changed. See [Server design](architecture/server-design.md#planned-text_to_sql-integration-change).
+Each call is a fresh run; the tool does no caching and no retries. The HTTP call is natively async, so it does not use a worker thread. A call took about 10 to 17 seconds against a local service on 2026-11-21.
+
+Unlike `get_current_time`, this tool cannot work without the service running and the key configured. If the service's knowledge store is empty it does not fail; it can produce SQL without schema grounding, so an answer that looks wrong is worth checking against the returned SQL.
+
+Verified on 2026-11-21 against a local instance of the service: a correct answer for a Futwork revenue question, the company-not-recognised message for an off-topic question, the credentials message for a wrong key, and the unavailable message for a closed port. Not verified: behavior under a service restart mid-request, the service's 5xx responses (covered only by fake responses in tests), and any deployed (non-local) instance.
 
 ## What is not covered
 
-There are no automated tests in this repository. The behavior above was read from the code and checked through an in-memory `fastmcp` client (tool listing, a successful call, an unknown-timezone error, an invalid `provider` value); the end-to-end behavior of each tool was exercised manually through client connections, not through a test suite. The tools perform no authentication and no per-caller authorization; see [Server design](architecture/server-design.md#known-gaps).
+Automated tests in `tests/` cover all three tools without network access (fakes replace DuckDuckGo, Tavily and the text-to-SQL service), plus tool registration and the in-memory protocol path (see [Server design](architecture/server-design.md#testing)). They do not call the real DuckDuckGo, Tavily or text-to-SQL service, so end-to-end behavior against those was checked manually. Every request to `/mcp` must carry a valid bearer token (see [Authentication](architecture/server-design.md#authentication)); the tools themselves do not yet check scopes, so any valid token can call every tool.

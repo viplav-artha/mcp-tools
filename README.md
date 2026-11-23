@@ -25,12 +25,11 @@ WebUI as clients. Still a learning project, not production-intent — see
   OpenClaw's own built-in `web_search` concept when connected as a NemoClaw-managed MCP server —
   see "Connecting this server to a NemoClaw sandbox" in `CLAUDE.md`.
 - **`text_to_sql(question: str)`** — answers a natural-language financial question (currently
-  scoped to Futwork's data) by generating and executing real SQL, wrapping
-  [rag-text-to-sql](https://github.com/viplav-artha/rag-text-to-sql)'s (`tool` branch)
-  `run_query`, consumed as a git submodule + editable local dependency — see "Setting up `text_to_sql`"
-  below for the extra infrastructure this one needs (unlike the other two tools, which need
-  nothing or one optional key). Always runs fresh against the live database — no caching, no
-  Redis needed to actually run.
+  scoped to Futwork's data) by calling a separate text-to-SQL service over HTTP
+  (`POST /query`, `X-API-Key` header). The service generates and runs the SQL; this tool only
+  forwards the question and returns the answer plus the SQL used. Needs `TEXT_TO_SQL_API_KEY`
+  (and `TEXT_TO_SQL_API_URL` unless the service is on `http://localhost:8000`) — see "Setting up
+  `text_to_sql`" below.
 
 ## Getting Started
 
@@ -43,16 +42,15 @@ WebUI as clients. Still a learning project, not production-intent — see
 ### 1. Clone and set up the environment
 
 ```bash
-git clone --recurse-submodules https://github.com/viplav-artha/mcp-tools.git
+git clone https://github.com/viplav-artha/mcp-tools.git
 cd mcp-tools
 python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-`--recurse-submodules` fetches `rag-text-to-sql/` (needed by `text_to_sql`) automatically — see
-"Setting up `text_to_sql`" below. Forgot the flag on a clone you already made? Run
-`git submodule update --init` instead of re-cloning.
+`text_to_sql` calls a separate text-to-SQL service over HTTP, so nothing else needs to be cloned or
+installed for it; see "Setting up `text_to_sql`" below.
 
 ### 2. Configure environment variables
 
@@ -60,11 +58,15 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` if needed — every variable has a working default:
+Edit `.env` — most variables have a working default, but **authentication does not**: set `AUTH_STATIC_TOKENS` (or `AUTH_REQUIRED=false` for local development) or the server will not start:
 
 | Variable | Default | Needed for |
 |---|---|---|
-| `TAVILY_API_KEY` | _(none)_ | only `web_search(provider="tavily")` |
+| `TAVILY_API_KEY` | _(none)_ | only `custom_web_search(provider="tavily")` |
+| `TEXT_TO_SQL_API_KEY` | _(none)_ | `text_to_sql`; the call fails with "not configured" without it |
+| `TEXT_TO_SQL_API_URL` | `http://localhost:8000` | where the text-to-SQL service listens |
+| `AUTH_REQUIRED` | `true` | whether `/mcp` needs a bearer token. **The server refuses to start** with this true and no tokens set; use `false` only for local development |
+| `AUTH_STATIC_TOKENS` | _(none)_ | JSON object of tokens: `{"<token>": {"client_id": "<name>", "scopes": ["search"]}}`, tokens at least 16 characters. Required unless `AUTH_REQUIRED=false` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8080` | letting a browser-based client (e.g. Open WebUI) call this server — see below |
 | `MCP_ALLOWED_HOSTS` | _(none)_ | extra `Host` values accepted besides localhost, e.g. a VM IP or public domain — required when clients reach the server by any other address |
 | `HOST` | `0.0.0.0` | which interface the server binds to |
@@ -82,34 +84,41 @@ terminal.
 
 ### Setting up `text_to_sql` (optional — the other two tools work without this)
 
-This tool wraps a separate, production-intent repo as a real dependency rather than duplicating
-its logic. It's tracked as a **git submodule** (see `.gitmodules`) — a committed pointer to that
-repo's exact commit, not a copy of its files, so the two repos' histories stay separate. Extra
-setup, one-time:
+`text_to_sql` calls a separate text-to-SQL service, which owns the model, database and knowledge
+store. Start that service (the `rag-text-to-sql` project), then set in `.env`:
 
-1. If you didn't clone this repo with `--recurse-submodules` (step 1 above), fetch it now:
-   ```bash
-   git submodule update --init
-   ```
-2. Install it as an editable dependency (already listed in `requirements.txt` as
-   `-e ./rag-text-to-sql`, so a plain `pip install -r requirements.txt` picks it up once step 1 is
-   done):
-   ```bash
-   pip install -e ./rag-text-to-sql
-   ```
-3. Fill in the Neon/AWS Bedrock variables in `.env` (see `.env.example`) — this tool needs real
-   infrastructure, unlike the other two. No Redis needed — caching was removed from
-   `rag-text-to-sql` entirely, so `text_to_sql`'s `run_query` call never touches it.
-4. Populate the local RAG knowledge store (`rag_store.db`, created in this project's root) — copy
-   an already-ingested one if you have it, or run the ingestion script fresh:
-   ```bash
-   cd rag-text-to-sql && python -m scripts.ingest_knowledge && cd ..
-   ```
-   An empty/missing store doesn't error — it silently produces wrong SQL (no schema context to
-   ground the LLM), so verify row counts if a query's answer looks off:
-   ```bash
-   sqlite3 rag_store.db "SELECT (SELECT count(*) FROM schema_chunks), (SELECT count(*) FROM few_shot_examples), (SELECT count(*) FROM company_profiles);"
-   ```
+```bash
+TEXT_TO_SQL_API_URL=http://localhost:8000   # omit if this is where it listens
+TEXT_TO_SQL_API_KEY=<the key that service expects in X-API-Key>
+```
+
+The timeout is 60 seconds (`REQUEST_TIMEOUT_SECONDS` in `src/tools/text_to_sql.py`). Without the
+key the tool returns an error saying so, without making a request.
+
+## Authentication
+
+Every request to `/mcp` must carry `Authorization: Bearer <token>`, where the token is one of the keys in `AUTH_STATIC_TOKENS`. Without a valid token the server answers `401` and runs nothing. Generate a token with:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+and put it in `.env`:
+
+```bash
+AUTH_STATIC_TOKENS={"<the token>":{"client_id":"your-name","scopes":["search"]}}
+```
+
+Check it (HTTPS when `TLS_CERT_FILE` is set; `-k` skips verification of the self-signed certificate):
+
+```bash
+curl -sk -o /dev/null -w "%{http_code}\n" -X POST https://127.0.0.1:8100/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer <the token>" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+```
+
+`200` means the token was accepted, `401` means it was not. MCP clients (Claude Code, Open WebUI, `mcp-remote`) must be configured to send the header; how to do that for each client has not been verified yet.
 
 ## Connecting a client
 
@@ -172,19 +181,20 @@ window alone doesn't reload it).
 
 - [Tools](docs/tools.md) — the contract of each tool.
 - [Server design](docs/architecture/server-design.md) — components, request path, framework, known gaps.
+- [Running locally](docs/running-locally.md) — commands to start the MCP server, LiteLLM and Open WebUI in three terminals, and the Open WebUI settings that must match.
 
 ## Known gaps
 
 - Tests so far cover `get_current_time` and `custom_web_search` (`tests/`); the server-level checks (imports, tool registration) are in `tests/test_server.py`; `text_to_sql` and the HTTP Host/Origin guard are untested. Run with `python -m pytest` after `pip install -e ".[dev]"`.
-- No auth/security hardening beyond CORS — this is a learning project, not a production server.
+- Authentication is step 1 of 3: a fixed table of bearer tokens in `.env` (plain text, no expiry, no revocation). No tool checks scopes yet, so any valid token can call every tool. Step 2 (signed JWTs) and step 3 (scopes per tool) are not built. See `docs/architecture/server-design.md`.
 - No license chosen yet.
-- `text_to_sql` pulls in a genuinely heavy dependency stack (`torch`, `sentence-transformers`,
-  `langgraph`, `sqlalchemy`, `psycopg`, `redis`) via its editable dependency — a big jump from the
-  other two tools' near-zero footprint, worth knowing before installing on a constrained machine.
-- `rag_store.db` (the local RAG knowledge store `text_to_sql` depends on) is plain environment
-  data, not shared or backed up anywhere — a fresh clone/environment needs it copied in or
-  re-ingested (see "Setting up `text_to_sql`" above), and a missing/empty one fails silently with
-  a wrong-looking answer rather than an error.
+- `text_to_sql` depends on a separate service being up and on a shared `X-API-Key`; there is no
+  retry, no per-user identity passed to the service, and no tested behavior against a deployed
+  instance. Its model, database and knowledge store (including the empty-store failure mode) are
+  that service's concern.
+- `requirements.txt` still lists packages that only the removed in-process pipeline needed
+  (`torch`, `langgraph`, `sqlalchemy`, `psycopg`, ...). `pyproject.toml` does not, and is the accurate
+  list of what the server needs.
 
 ## License
 
