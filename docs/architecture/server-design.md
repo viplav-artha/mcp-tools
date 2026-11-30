@@ -125,6 +125,7 @@ flowchart LR
 | File | Owns |
 | --- | --- |
 | `src/auth.py` | `build_auth()`: reads `AUTH_REQUIRED` and `AUTH_STATIC_TOKENS`, validates them, and returns the token verifier (or `None` when auth is explicitly off). Raises `AuthConfigError` on a missing or invalid configuration |
+| `src/code_mode.py` | `build_code_mode()`: reads `CODE_MODE`, `CODE_MODE_MAX_TOOL_CALLS` and `CODE_MODE_TIMEOUT_SECONDS` and returns `fastmcp`'s experimental `CodeMode` transform, or `None` when off. Raises `CodeModeConfigError` on an invalid value or a missing sandbox library |
 | `src/server.py` | The single entry point: the shared `FastMCP(name="tools", auth=build_auth())` instance, the HTTP app, CORS, the Host/Origin guard, optional TLS, and `main()`, which runs uvicorn |
 | `src/tools/__init__.py` | `register_all(mcp)`, the one explicit list of tool modules |
 | `src/tools/get_current_time.py` | The `get_current_time` function and its `register(mcp)` |
@@ -178,6 +179,9 @@ This replaces the earlier approach (commit `1214240`, 2026-09-11) of disabling D
 | `TEXT_TO_SQL_API_URL` | `http://localhost:8000` | Base URL of the text-to-SQL service; the tool posts to `<URL>/query` |
 | `TEXT_TO_SQL_API_KEY` | unset | Sent as the `X-API-Key` header. Required: the tool raises `TEXT_TO_SQL_API_KEY not configured` without it |
 | `AUTH_REQUIRED` | `true` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` (case-insensitive). Anything else stops startup. When true, the server will not start without `AUTH_STATIC_TOKENS` |
+| `CODE_MODE` | `false` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`. Anything else stops startup. When true, clients see `search`, `get_schema` and `execute` instead of the individual tools. Needs `pydantic-monty` (`pip install "fastmcp[code-mode]"`) or startup fails |
+| `CODE_MODE_MAX_TOOL_CALLS` | `20` | Positive whole number: most `call_tool()` calls one `execute` may make |
+| `CODE_MODE_TIMEOUT_SECONDS` | `60` | Positive number: wall-clock limit for one `execute` |
 | `AUTH_STATIC_TOKENS` | unset | JSON object `{"<token>": {"client_id": "<name>", "scopes": ["<scope>"]}}`. Tokens of at least 16 characters. Required unless `AUTH_REQUIRED=false` |
 
 `.env` is loaded with `python-dotenv` and is git-ignored. Only `.env.example`, which holds placeholders, is tracked. Secrets are named here by variable only. The `text_to_sql` variables are in the table above and in the section below.
@@ -207,6 +211,28 @@ Effects on this repository:
 - The tool's `X-API-Key` credential is a shared service key, not a per-user identity. The service does not receive who the caller is. Per-user authentication on this server is still planned (below).
 
 Verified 2026-11-21 against a local service: a correct revenue answer through the real tool, the company-not-recognised message, the credentials message for a wrong key, and the unavailable message for a closed port. Concurrency was checked directly against the service with 1, 4 and 8 simultaneous requests: all returned 200 and the correct figure, with total times of 16.6, 10.9 and 13.9 seconds (a small sample taken while another client was also using the service). Not verified: a deployed instance, the service's behavior at higher concurrency or under Bedrock rate limits, and 5xx responses from the real service.
+
+## Code Mode
+
+Status: **Implemented 2026-11-24, experimental, off by default.** It uses `fastmcp` 4.2.3's `fastmcp.experimental.transforms.code_mode.CodeMode`, which can change between versions. It follows the idea in Cloudflare's "Code Mode": the client sees a few meta-tools and reaches the real tools by writing code.
+
+With `CODE_MODE=true`, `src/server.py` attaches the transform after `register_all`. Clients then see three tools instead of the registered ones:
+
+- `search`: finds tools by keyword, over the tools the caller is allowed to see.
+- `get_schema`: returns the parameters of named tools.
+- `execute`: takes Python that calls `await call_tool(name, params)`. It runs in a `pydantic-monty` sandbox (a separate minimal interpreter, reporting `3.14.0 (Monty)`), and the result is returned as response text.
+
+The registered tools are unchanged. Hidden tools stay callable by name: a direct `tools/call` of `get_current_time` still worked with the transform on, so hiding a tool is not access control. Per-tool `auth=require_scopes(...)` is applied to calls made from `execute`: with a stand-in sandbox, a caller without the scope could neither see nor call the protected tool (`Unknown tool`) and a caller with it could. No real tool has a scope yet.
+
+Verified 2026-11-24, with `pydantic-monty` 1.6.0:
+
+- Over real HTTP with static-token auth: the client lists `execute`, `get_schema` and `search`; a wrong token is rejected; two chained `get_current_time` calls return together through `execute`.
+- In the sandbox: `os.environ`, `os.getenv`, `socket`, `urllib`, `httpx`, `subprocess`, `__import__`, `open()` and imports of this repository's code are refused or missing. A call limit, a 100 MB memory limit and the wall-clock limit all fired (an infinite loop stopped at 6 s).
+- Startup fails with `CodeModeConfigError` for a typo in `CODE_MODE`, a non-positive limit, and (with the library hidden) a missing sandbox library. All 86 existing tests pass with the switch off.
+
+Not verified: any real escape attempt beyond the ones above, behaviour with Open WebUI or other clients, per-tool scopes with the real sandbox (none exist yet), and how models cope with having to write code. `pydantic-monty` is not yet declared in `pyproject.toml`, and there are no tests of `src/code_mode.py` yet.
+
+Trade-offs: a simple question takes more steps (search, optionally get_schema, then execute) than one direct call, and clients that show or approve tools by name will see only `execute`. It pays off with many tools or chained calls, not with three tools.
 
 ## Known gaps
 

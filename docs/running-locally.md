@@ -16,6 +16,7 @@ Three processes make up the local stack. Run each in its own terminal so its log
 - `openwebui-venv` exists (Python 3.11 or 3.12; Open WebUI does not support 3.14, which `.venv` uses).
 - LiteLLM is installed at `~/.venvs/litellm-venv`.
 - `.env` is filled in from `.env.example`. The MCP server refuses to start unless `AUTH_STATIC_TOKENS` is set, or `AUTH_REQUIRED=false` for local development.
+- `.env` also holds `LITELLM_MASTER_KEY` and `LITELLM_DATABASE_URL` (a Postgres database separate from any other `DATABASE_URL`) for LiteLLM's Admin UI.
 - `litellm_config.yaml` (git-ignored, holds the AWS profile) lists the models. Models used so far: `nova-pro` and `kimi-k2-5` (Bedrock model `moonshotai.kimi-k2.5`).
 - `cert.pem` and `key.pem` exist in the repo root if the MCP server runs over https (both git-ignored).
 
@@ -37,10 +38,15 @@ Ready when the log shows `Uvicorn running on https://0.0.0.0:8100`. The server r
 
 ```bash
 cd /Users/viplavsingh/Desktop/project/mcp
+export LITELLM_MASTER_KEY="$(grep -E '^LITELLM_MASTER_KEY=' .env | cut -d= -f2- | tr -d '"')"
+export DATABASE_URL="$(grep -E '^LITELLM_DATABASE_URL=' .env | cut -d= -f2- | tr -d '"')"
 ~/.venvs/litellm-venv/bin/litellm --config litellm_config.yaml --port 4000
 ```
 
-For full request and response logging, add `--detailed_debug`. That output is very verbose; use it only while diagnosing.
+- The first two lines read `LITELLM_MASTER_KEY` and `LITELLM_DATABASE_URL` from `.env` into the shell. LiteLLM itself reads the variable `DATABASE_URL`, so the second line copies the value under that name. This is deliberate: `.env` already has a `DATABASE_URL` for another purpose, and an exported value takes precedence over the file.
+- With a master key set, the Admin UI at `http://localhost:4000/ui` accepts username `admin` and the master key as the password. The UI needs the Postgres database; start one if needed: `docker run -d --name litellm-pg -e POSTGRES_PASSWORD=pass -e POSTGRES_DB=litellm -p 5432:5432 postgres:16` (the URL then uses user `postgres`).
+- API calls to LiteLLM now require `Authorization: Bearer <master key>`. Put the key in the API key field of the LiteLLM connection in Open WebUI (Admin Panel, Settings, Connections).
+- For full request and response logging, add `--detailed_debug`. That output is very verbose; use it only while diagnosing.
 
 ### Terminal 3: Open WebUI
 
@@ -101,6 +107,8 @@ Notes:
 | `text_to_sql` returns "TEXT_TO_SQL_API_KEY not configured" | Key missing from `.env`, or `.env` edited without a restart | Add the key, restart the MCP server |
 | `text_to_sql` returns "service is unavailable" | The text-to-SQL service on port 8000 is not running | Start that service |
 | Model shows only a "Thought" and no answer or tool call (`nova-pro`) | Nova returns reasoning text before the tool call, so LiteLLM numbers the tool call index 1; Open WebUI did not execute it (cause not fully proven) | Use `kimi-k2-5`, which worked |
+| Open WebUI chat fails with `401` from LiteLLM after setting a master key | The LiteLLM connection has no API key | Enter `LITELLM_MASTER_KEY` as the API key of that connection |
+| LiteLLM Admin UI login fails or the UI is empty | No master key or no reachable Postgres at `LITELLM_DATABASE_URL` | Check both values in `.env`, start Postgres, restart LiteLLM |
 | Model list missing a new model in Open WebUI | Open WebUI fetched the model list before the LiteLLM change | Restart LiteLLM, then reload the Open WebUI page |
 
 ## Verification

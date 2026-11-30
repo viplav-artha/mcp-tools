@@ -57,7 +57,10 @@ graphs so the project's history and structure are visible at a glance.
 [17] src/tools/text_to_sql.py rewritten (HTTP call) + tests/test_text_to_sql.py
      |
      v
-[18] src/auth.py + tests/conftest.py + tests/test_auth.py   <-- latest
+[18] src/auth.py + tests/conftest.py + tests/test_auth.py
+     |
+     v
+[19] src/code_mode.py (+ wiring in src/server.py, one line in tests/conftest.py)   <-- latest
 ```
 
 ## Routes Graph (import / dependency connections)
@@ -97,7 +100,9 @@ repository; `src/server.py` imports `build_auth` from it. `tests/test_auth.py` i
 node 11 (same Timeline step): it imports `build_auth`, `AuthConfigError` and
 `MIN_TOKEN_LENGTH` from node 10, `register_all` from node 2, and imports and
 reloads `src.server` (node 1). `tests/conftest.py` has no imports from this
-repository, so it is not a node.
+repository, so it is not a node. `src/code_mode.py` is node 12 (Timeline `[19]`): it
+imports nothing from this repository, and `src/server.py` imports `build_code_mode`
+from it.
 
 Path note: `tools/` was moved to `src/tools/` on 2026-11-20 (with an empty
 `src/__init__.py`). The graph below uses the current paths; the Timeline and
@@ -116,6 +121,7 @@ graph TD
     n9["[9] tests/test_text_to_sql.py"]
     n10["[10] src/auth.py"]
     n11["[11] tests/test_auth.py"]
+    n12["[12] src/code_mode.py"]
     n3 -->|register| n2
     n4 -->|register| n2
     n5 -->|register| n2
@@ -130,6 +136,7 @@ graph TD
     n10 -->|build_auth, AuthConfigError, MIN_TOKEN_LENGTH| n11
     n2 -->|register_all| n11
     n1 -->|src.server module| n11
+    n12 -->|build_code_mode| n1
     n2 -->|register_all| n1
 ```
 
@@ -501,3 +508,40 @@ chat and in CLAUDE.md, not here).
   `.git/modules/rag-text-to-sql`, then `pip uninstall rag-text-to-sql`. Removed the
   `-e ./rag-text-to-sql` line from `requirements.txt`; the rest of that file was not
   regenerated. The empty `.gitmodules` file left behind was then removed with `git rm`.
+
+### [19] src/code_mode.py
+- Motive: with many tools, listing every tool definition to the model costs context
+  and forces one model round trip per call. fastmcp 4.2.3 ships an experimental
+  `CodeMode` transform that replaces the tool list with `search`, `get_schema` and
+  `execute`, where `execute` runs model-written Python that calls the real tools
+  with `call_tool(name, params)` inside a sandbox. This file builds that transform
+  from environment settings. It is not attached to the server yet (that is the
+  next file, `src/server.py`).
+- Logic: `build_code_mode()` returns `None` unless `CODE_MODE` is explicitly true;
+  an unrecognised value raises `CodeModeConfigError` (same rule as `AUTH_REQUIRED`),
+  because enabling it changes what every client sees. `CODE_MODE_MAX_TOOL_CALLS`
+  (default 20) and `CODE_MODE_TIMEOUT_SECONDS` (default 60, room for the 10 to 17
+  second `text_to_sql` call) must be positive numbers. When enabled without a
+  `sandbox_provider`, it checks `pydantic_monty` can be found and raises with the
+  install command if not, so a misconfigured server fails at startup, not on the
+  first `execute`. The experimental import is inside the function so a future
+  fastmcp change cannot break startup with the switch off. Checked live with the
+  real sandbox (pydantic-monty 1.6.0, installed in the project environment): code
+  can chain several tool calls in one run; `os.environ`, `os.getenv`, `socket`,
+  `urllib`, `httpx`, `subprocess`, `open()` and `__import__` are refused or
+  missing; a tool-call limit, a memory limit (100 MB) and the wall-clock limit
+  (an infinite loop stopped at 6 s) all fired. My first check of the missing-library
+  branch did not test it, because the library had been installed; it needs a test
+  that hides the library.
+- Wiring (same step, 2026-11-24): `src/server.py` imports `build_code_mode`, calls it
+  after `register_all(mcp)`, and attaches the result with `mcp.add_transform(...)`
+  only when it is not `None`. Attaching after registration lets the transform wrap
+  the real tools. `tests/conftest.py` sets `CODE_MODE=false` for the test session,
+  for the same reason as `AUTH_REQUIRED=false`: `load_dotenv()` would otherwise
+  carry a developer's `.env` value into the tests, and with it on the server-level
+  tests would see `search`, `get_schema` and `execute` instead of the real tools.
+  Verified with the switch off (all 86 tests pass) and on, over real HTTP with auth
+  on: the client lists the three meta-tools, a wrong token is rejected, and an
+  `execute` with two chained `get_current_time` calls returns both results in the
+  response text. With the sandbox library hidden, or `CODE_MODE=ture`, the import
+  of `src.server` fails with `CodeModeConfigError`.

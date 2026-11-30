@@ -66,6 +66,9 @@ Edit `.env` — most variables have a working default, but **authentication does
 | `TEXT_TO_SQL_API_KEY` | _(none)_ | `text_to_sql`; the call fails with "not configured" without it |
 | `TEXT_TO_SQL_API_URL` | `http://localhost:8000` | where the text-to-SQL service listens |
 | `AUTH_REQUIRED` | `true` | whether `/mcp` needs a bearer token. **The server refuses to start** with this true and no tokens set; use `false` only for local development |
+| `CODE_MODE` | `false` | experimental: when `true`, clients see `search`, `get_schema` and `execute` instead of the individual tools (needs `pip install "fastmcp[code-mode]"`; the server refuses to start without it) |
+| `CODE_MODE_MAX_TOOL_CALLS` | `20` | most tool calls one `execute` may make |
+| `CODE_MODE_TIMEOUT_SECONDS` | `60` | wall-clock limit for one `execute` |
 | `AUTH_STATIC_TOKENS` | _(none)_ | JSON object of tokens: `{"<token>": {"client_id": "<name>", "scopes": ["search"]}}`, tokens at least 16 characters. Required unless `AUTH_REQUIRED=false` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8080` | letting a browser-based client (e.g. Open WebUI) call this server — see below |
 | `MCP_ALLOWED_HOSTS` | _(none)_ | extra `Host` values accepted besides localhost, e.g. a VM IP or public domain — required when clients reach the server by any other address |

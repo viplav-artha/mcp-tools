@@ -8,6 +8,8 @@ This server exposes three MCP tools over Streamable HTTP at `/mcp`. Each tool li
 | `custom_web_search` | `src/tools/web_search.py` | DuckDuckGo (default, no key); Tavily (optional, `TAVILY_API_KEY`) |
 | `text_to_sql` | `src/tools/text_to_sql.py` | A separate text-to-SQL HTTP service (`TEXT_TO_SQL_API_URL`, `TEXT_TO_SQL_API_KEY`) |
 
+With `CODE_MODE=true` (off by default) clients do not see these tools directly: they see `search`, `get_schema` and `execute`, and call the tools below from sandboxed Python. The tools themselves are unchanged. See [Server design](architecture/server-design.md#code-mode).
+
 ## Error behavior
 
 A tool that raises an exception does not crash the server. The framework catches it and returns a tool error whose text is `Error calling tool '<name>': <exception message>`, which the client passes to the model. Tools here raise `ValueError` for bad input or a domain failure so the message is readable by the model. Other exceptions (network failures, upstream errors) propagate unwrapped and are reported the same way, with whatever message the underlying library produced. `mask_error_details` is not set, so exception messages are visible to the caller; this must be revisited before the server returns data from internal backends.

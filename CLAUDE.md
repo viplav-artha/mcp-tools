@@ -641,6 +641,26 @@ not started.
     them, so the records were removed. Environment variables are still read with
     `os.getenv` (config.py is not built).
 
+19. `src/code_mode.py` (2026-11-24, branch `feat/cloudflare-v2`, local only) — builds
+    fastmcp's experimental `CodeMode` transform (the Cloudflare "code mode" idea:
+    clients see `search`, `get_schema`, `execute` and call the real tools from
+    sandboxed Python). `build_code_mode()` is `None` unless `CODE_MODE` is explicitly
+    true (typos are errors); `CODE_MODE_MAX_TOOL_CALLS` (20) and
+    `CODE_MODE_TIMEOUT_SECONDS` (60); fails at startup if the sandbox library
+    (`pydantic-monty`, extra `fastmcp[code-mode]`) is missing. **Attached in
+    `src/server.py`** (`mcp.add_transform(...)` after `register_all`, only when the
+    switch is on) and `tests/conftest.py` pins `CODE_MODE=false` so a developer's
+    `.env` cannot change what the server-level tests see. **Not in `pyproject.toml`
+    yet; no tests of its own yet.** Verified over real HTTP with static-token auth:
+    the client sees `execute`/`get_schema`/`search`, a wrong token is rejected, two
+    chained `get_current_time` calls return through `execute` (the answer is in
+    the response text, `data` is empty); fail-fast with the library hidden and with
+    a typo. Verified
+    with the real sandbox: tool chaining works, env vars/network/files/subprocess are
+    unavailable, call/memory/time limits fire. Per-tool scopes still apply to calls
+    made from `execute` (checked earlier with a stand-in sandbox); a hidden tool is
+    still callable by name directly, so hiding is not access control.
+
 (`tools/__init__.py` (now `src/tools/__init__.py`) was originally created, as an empty package marker — not
 numbered, per the usual convention.)
 

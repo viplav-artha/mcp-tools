@@ -7,6 +7,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 
 from src.auth import build_auth
+from src.code_mode import build_code_mode
 from src.tools import register_all
 
 load_dotenv()
@@ -14,6 +15,13 @@ load_dotenv()
 # Fail closed: building the server raises if auth is required but not configured.
 mcp = FastMCP(name="tools", auth=build_auth())
 register_all(mcp)
+
+# Code Mode (off unless CODE_MODE=true). When on, clients see `search`,
+# `get_schema` and `execute` instead of the individual tools, and the real tools
+# are called from sandboxed code. Attached after register_all so it wraps them.
+_code_mode = build_code_mode()
+if _code_mode is not None:
+    mcp.add_transform(_code_mode)
 
 
 def _csv(name: str, default: str = "") -> list[str]:
