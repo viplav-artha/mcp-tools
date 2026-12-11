@@ -51,7 +51,16 @@ graphs so the project's history and structure are visible at a glance.
 [15] tests/test_web_search.py
      |
      v
-[16] tests/test_server.py   <-- latest
+[16] tests/test_server.py
+     |
+     v
+[17] src/tools/text_to_sql.py rewritten (HTTP call) + tests/test_text_to_sql.py
+     |
+     v
+[18] src/auth.py + tests/conftest.py + tests/test_auth.py
+     |
+     v
+[19] src/code_mode.py (+ wiring in src/server.py, one line in tests/conftest.py)   <-- latest
 ```
 
 ## Routes Graph (import / dependency connections)
@@ -75,16 +84,25 @@ imports the three tool modules — `src/tools/get_current_time.py` (node 3,
 Timeline `[5]`), `src/tools/web_search.py` (node 4, Timeline `[7]`) and
 `src/tools/text_to_sql.py` (node 5, Timeline `[10]`) — and calls each one's
 `register(mcp)`. Tool modules import nothing from `src/server.py`.
-`text_to_sql.py` additionally imports `run_query` from the externally-installed
-`rag-text-to-sql` package (not itself a node in this graph — it's a separate
-project's own codebase, same reasoning as why `fastmcp`/`httpx`/`ddgs` aren't
-nodes here either). `tests/test_get_current_time.py` is Routes Graph node 6
+Since 2026-11-21 `text_to_sql.py` no longer imports `rag-text-to-sql`: it calls a
+text-to-SQL service over HTTP with `httpx`, like `web_search.py` does for Tavily
+(earlier it imported `run_query` from that package, which was not a node in this
+graph for the same reason `fastmcp`/`httpx`/`ddgs` are not). `tests/test_get_current_time.py` is Routes Graph node 6
 (Timeline `[14]`): it imports `get_current_time` directly from node 3, without
 going through `src/server.py`. `tests/test_web_search.py` is node 7 (Timeline
 `[15]`): it imports `custom_web_search` and `TAVILY_SEARCH_URL` from node 4, and
 `mcp` from node 1 for its two protocol-level cases. `tests/test_server.py` is
 node 8 (Timeline `[16]`): it imports `mcp` from node 1 and `_MODULES` and
-`register_all` from node 2.
+`register_all` from node 2. `tests/test_text_to_sql.py` is node 9 (Timeline
+`[17]`): it imports `text_to_sql` from node 5 and `mcp` from node 1.
+`src/auth.py` is node 10 (Timeline `[18]`): it imports nothing from this
+repository; `src/server.py` imports `build_auth` from it. `tests/test_auth.py` is
+node 11 (same Timeline step): it imports `build_auth`, `AuthConfigError` and
+`MIN_TOKEN_LENGTH` from node 10, `register_all` from node 2, and imports and
+reloads `src.server` (node 1). `tests/conftest.py` has no imports from this
+repository, so it is not a node. `src/code_mode.py` is node 12 (Timeline `[19]`): it
+imports nothing from this repository, and `src/server.py` imports `build_code_mode`
+from it.
 
 Path note: `tools/` was moved to `src/tools/` on 2026-11-20 (with an empty
 `src/__init__.py`). The graph below uses the current paths; the Timeline and
@@ -100,6 +118,10 @@ graph TD
     n6["[6] tests/test_get_current_time.py"]
     n7["[7] tests/test_web_search.py"]
     n8["[8] tests/test_server.py"]
+    n9["[9] tests/test_text_to_sql.py"]
+    n10["[10] src/auth.py"]
+    n11["[11] tests/test_auth.py"]
+    n12["[12] src/code_mode.py"]
     n3 -->|register| n2
     n4 -->|register| n2
     n5 -->|register| n2
@@ -108,6 +130,13 @@ graph TD
     n1 -->|mcp| n7
     n1 -->|mcp| n8
     n2 -->|_MODULES, register_all| n8
+    n5 -->|text_to_sql| n9
+    n1 -->|mcp| n9
+    n10 -->|build_auth| n1
+    n10 -->|build_auth, AuthConfigError, MIN_TOKEN_LENGTH| n11
+    n2 -->|register_all| n11
+    n1 -->|src.server module| n11
+    n12 -->|build_code_mode| n1
     n2 -->|register_all| n1
 ```
 
@@ -418,3 +447,101 @@ chat and in CLAUDE.md, not here).
   removing a module from `_MODULES`, adding an unlisted module file, listing a
   module twice and removing a docstring; the matching tests failed each time,
   and everything was restored.
+
+### [17] src/tools/text_to_sql.py (rewritten) and tests/test_text_to_sql.py
+- Motive: the in-process pipeline made this server install `torch`, `langgraph`,
+  a database driver and a local SQLite store, and made every call hold a worker
+  thread for about ten seconds, which caps concurrent users at the thread pool
+  size. The pipeline now runs as a separate service, so this tool only forwards
+  the question over HTTP.
+- Logic: `POST {TEXT_TO_SQL_API_URL}/query` with `{"question": ...}` and an
+  `X-API-Key` header from `TEXT_TO_SQL_API_KEY`, 60 second timeout, one
+  `httpx.AsyncClient` per call, no retries. No key raises `ValueError` before
+  any request. Timeout, connection failure, 401/403, other non-200 statuses and
+  a malformed 200 body each raise `ValueError` with a fixed message that never
+  contains the key, URL or response body. HTTP 404 with a string `detail` (the
+  service's "company not recognised" answer, found by calling it with an
+  off-topic question) is raised with that text; a bare "Not Found" stays
+  generic. A 200 body with `company_detection_error`, `validation_error` or
+  `execution_error` set raises that text, in that order. The tests (22 cases)
+  use `httpx.MockTransport` with an autouse fixture that forbids real network
+  calls and replaces the key and URL. Verified by dropping the header, leaking
+  the body into a message, swapping the error order and not catching the timeout;
+  each was caught and restored. Also run live against a local service: correct
+  answer, company-not-recognised message, wrong-key message, closed-port
+  message. `requirements.txt` and the `rag-text-to-sql` submodule were left as
+  they are; the server no longer needs them.
+
+### [18] src/auth.py, tests/conftest.py and tests/test_auth.py
+- Motive: until this step any client that could reach the port could list and call
+  every tool. The goal of this server is to learn how MCP authentication works, so
+  the first step uses only what `fastmcp` ships: a fixed table of bearer tokens
+  (`StaticTokenVerifier`). No identity service is involved.
+- Logic: `build_auth()` reads `AUTH_REQUIRED` and `AUTH_STATIC_TOKENS`. Auth is
+  required unless `AUTH_REQUIRED` is explicitly false (fail closed). An
+  unrecognised value raises `AuthConfigError`, so a typo cannot turn auth off.
+  With auth required and no tokens the function raises, `src/server.py` fails at
+  import, and the process exits before it listens. Tokens are a JSON object of
+  token to `client_id` and `scopes`; each token must be at least 16 characters;
+  error messages name the entry's position, never the token.
+  `FastMCP(name="tools", auth=build_auth())` makes `fastmcp` check
+  `Authorization: Bearer <token>` on `/mcp`: missing, malformed or unknown tokens
+  get 401 and no tool runs. Authentication is part of the HTTP layer, so the
+  in-memory client used by the other tests bypasses it; `tests/test_auth.py`
+  therefore sends real requests through an in-process ASGI transport, running the
+  app's lifespan. `tests/conftest.py` sets `AUTH_REQUIRED=false` for the test
+  session so the other files can import `src.server`. 39 cases. Two cases reload
+  the real `src.server` module; their first version imported it before setting the
+  environment, which passed in the full suite and failed when the file ran alone,
+  found while checking that the tests fail when the code is broken. Broken six
+  ways (fail-open default, typo treated as off, `auth=` not passed in the server,
+  length check removed, token leaked in an error, verifier accepting anything);
+  each was caught and restored. Run live over HTTPS: 401 for no or wrong token,
+  200 for both configured tokens, no start when unconfigured, 421 for a foreign
+  Host even with a valid token (the Host guard runs before the token check).
+  Not built: signed JWTs (step 2), scopes per tool (step 3).
+
+- Removal of the `rag-text-to-sql` submodule (2026-11-21): after the HTTP rewrite
+  nothing imports it. Checked first that the submodule had no local changes, no
+  unpushed commits and no stashes, and that the running service used a different
+  directory. Ran `git submodule deinit -f`, `git rm -f` and removed
+  `.git/modules/rag-text-to-sql`, then `pip uninstall rag-text-to-sql`. Removed the
+  `-e ./rag-text-to-sql` line from `requirements.txt`; the rest of that file was not
+  regenerated. The empty `.gitmodules` file left behind was then removed with `git rm`.
+
+### [19] src/code_mode.py
+- Motive: with many tools, listing every tool definition to the model costs context
+  and forces one model round trip per call. fastmcp 4.2.3 ships an experimental
+  `CodeMode` transform that replaces the tool list with `search`, `get_schema` and
+  `execute`, where `execute` runs model-written Python that calls the real tools
+  with `call_tool(name, params)` inside a sandbox. This file builds that transform
+  from environment settings. It is not attached to the server yet (that is the
+  next file, `src/server.py`).
+- Logic: `build_code_mode()` returns `None` unless `CODE_MODE` is explicitly true;
+  an unrecognised value raises `CodeModeConfigError` (same rule as `AUTH_REQUIRED`),
+  because enabling it changes what every client sees. `CODE_MODE_MAX_TOOL_CALLS`
+  (default 20) and `CODE_MODE_TIMEOUT_SECONDS` (default 60, room for the 10 to 17
+  second `text_to_sql` call) must be positive numbers. When enabled without a
+  `sandbox_provider`, it checks `pydantic_monty` can be found and raises with the
+  install command if not, so a misconfigured server fails at startup, not on the
+  first `execute`. The experimental import is inside the function so a future
+  fastmcp change cannot break startup with the switch off. Checked live with the
+  real sandbox (pydantic-monty 1.6.0, installed in the project environment): code
+  can chain several tool calls in one run; `os.environ`, `os.getenv`, `socket`,
+  `urllib`, `httpx`, `subprocess`, `open()` and `__import__` are refused or
+  missing; a tool-call limit, a memory limit (100 MB) and the wall-clock limit
+  (an infinite loop stopped at 6 s) all fired. My first check of the missing-library
+  branch did not test it, because the library had been installed; it needs a test
+  that hides the library.
+- Wiring (same step, 2026-11-24): `src/server.py` imports `build_code_mode`, calls it
+  after `register_all(mcp)`, and attaches the result with `mcp.add_transform(...)`
+  only when it is not `None`. Attaching after registration lets the transform wrap
+  the real tools. `tests/conftest.py` sets `CODE_MODE=false` for the test session,
+  for the same reason as `AUTH_REQUIRED=false`: `load_dotenv()` would otherwise
+  carry a developer's `.env` value into the tests, and with it on the server-level
+  tests would see `search`, `get_schema` and `execute` instead of the real tools.
+  Verified with the switch off (all 86 tests pass) and on, over real HTTP with auth
+  on: the client lists the three meta-tools, a wrong token is rejected, and an
+  `execute` with two chained `get_current_time` calls returns both results in the
+  response text. With the sandbox library hidden, or `CODE_MODE=ture`, the import
+  of `src.server` fails with `CodeModeConfigError`.
