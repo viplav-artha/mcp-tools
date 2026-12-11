@@ -52,6 +52,13 @@ export DATABASE_URL="$(grep -E '^LITELLM_DATABASE_URL=' .env | cut -d= -f2- | tr
 
 ```bash
 cd /Users/viplavsingh/Desktop/project/mcp
+export ENABLE_OAUTH_SIGNUP=true
+export OAUTH_CLIENT_ID=open-webui
+export OAUTH_CLIENT_SECRET='<client secret from Keycloak: Clients, open-webui, Credentials>'
+export OPENID_PROVIDER_URL=http://localhost:9090/realms/mcp-learning/.well-known/openid-configuration
+export OAUTH_PROVIDER_NAME=Keycloak
+export OAUTH_SCOPES="openid email profile"
+export OAUTH_MERGE_ACCOUNTS_BY_EMAIL=true
 cat "$(openwebui-venv/bin/python -c 'import certifi; print(certifi.where())')" cert.pem > .run/ca-bundle.pem
 export SSL_CERT_FILE="$PWD/.run/ca-bundle.pem" REQUESTS_CA_BUNDLE="$PWD/.run/ca-bundle.pem" CURL_CA_BUNDLE="$PWD/.run/ca-bundle.pem"
 openwebui-venv/bin/open-webui serve

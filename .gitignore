@@ -77,3 +77,6 @@ webui.db
 
 # Local server logs, pid files and CA bundle (start-all.sh)
 .run/
+
+# Claude Code local state and worktrees
+.claude/
