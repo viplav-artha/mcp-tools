@@ -18,6 +18,11 @@ dev = [
     "pytest>=9.0",
     "pytest-asyncio>=1.0",
 ]
+# Only needed for the browser agent tools (browser_task_*). The server runs
+# without it; those tools then report that the library is missing.
+browser = [
+    "browser-use>=1.0.8,<2",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
